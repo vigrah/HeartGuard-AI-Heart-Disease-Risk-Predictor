@@ -24,7 +24,7 @@ streamlit run app.py
 ```
 
 ## Live demo
-_Add your deployed Streamlit Cloud link here after deployment._
+https://heartdiseaseprediction-lcdtijokibqskyz5knhpax.streamlit.app/_
 
 ---
 
