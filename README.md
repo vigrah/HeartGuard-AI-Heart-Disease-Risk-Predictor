@@ -24,7 +24,9 @@ streamlit run app.py
 ```
 
 ## Live demo
-https://heartdiseaseprediction-lcdtijokibqskyz5knhpax.streamlit.app/_
+https://heartdiseaseprediction-lcdtijokibqskyz5knhpax.streamlit.app/
+
+
 
 ---
 
