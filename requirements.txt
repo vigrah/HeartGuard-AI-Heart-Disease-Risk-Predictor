@@ -5,3 +5,7 @@ joblib
 scikit-learn
 plotly
 pdfplumber
+pypdf
+PyPDF2
+pytesseract
+Pillow
