@@ -6,8 +6,7 @@
 
 ## 🔗 Try it live
 
-_Add your Streamlit Cloud URL here once deployed, e.g._
-`https://heartguard-ai.streamlit.app`
+https://heart-guard-ai.streamlit.app/
 
 ## ✨ What makes HeartGuard AI different
 
