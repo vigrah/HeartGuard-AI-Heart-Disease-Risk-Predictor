@@ -475,6 +475,13 @@ def features_to_model_frame(row):
         row[c] = row[c].astype(str)
 
     encoded = pd.get_dummies(row[REQUIRED_COLS], columns=["Sex", "ChestPainType", "RestingECG", "ExerciseAngina", "ST_Slope"])
+
+    # Ensure every column the model expects exists (one-hot may drop unseen categories)
+    for col in expected_columns:
+        if col not in encoded.columns:
+            encoded[col] = 0
+    encoded = encoded[expected_columns]
+
     return encoded, row
 
 
