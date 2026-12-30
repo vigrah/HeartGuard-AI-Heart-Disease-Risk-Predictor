@@ -426,64 +426,48 @@ def read_uploaded_file(uploaded_file):
 
 
 def normalize_features_row(row):
-    row = row.copy()
-    # Clean numeric columns — coerce to number, replace NaN with default
-    for col in ["Age", "RestingBP", "MaxHR"]:
-        val = row[col] if col in row.columns else 0
-        try:
-            val = pd.to_numeric(val, errors="coerce")
-        except Exception:
-            val = 0
-        if pd.isna(val):
-            val = 0
-        row[col] = int(val)
-    for col in ["Cholesterol", "Oldpeak"]:
-        val = row[col] if col in row.columns else 0.0
-        try:
-            val = pd.to_numeric(val, errors="coerce")
-        except Exception:
-            val = 0.0
-        if pd.isna(val):
-            val = 0.0
-        row[col] = float(val)
-    if "FastingBS" not in row.columns:
-        row["FastingBS"] = 0
-    try:
-        fbs = pd.to_numeric(row["FastingBS"], errors="coerce")
-        row["FastingBS"] = int(fbs) if pd.notna(fbs) else 0
-    except Exception:
-        row["FastingBS"] = 0
+    """Extract scalar values from a single-row DataFrame and return a clean dict."""
+    data = row.iloc[0].to_dict() if hasattr(row, "iloc") else dict(row)
 
-    # Clean categorical columns — always strings, never NaN
-    if "Sex" in row.columns:
-        s = str(row["Sex"]).strip().lower()
-        row["Sex"] = "M" if s.startswith("m") else ("F" if s.startswith("f") else "M")
-    else:
-        row["Sex"] = "M"
-    if "ChestPainType" in row.columns:
-        row["ChestPainType"] = str(row["ChestPainType"]).strip().upper() or "ASY"
-    else:
-        row["ChestPainType"] = "ASY"
-    if "RestingECG" in row.columns:
-        row["RestingECG"] = str(row["RestingECG"]).strip() or "Normal"
-    else:
-        row["RestingECG"] = "Normal"
-    if "ExerciseAngina" in row.columns:
-        ea = str(row["ExerciseAngina"]).strip().lower()
-        row["ExerciseAngina"] = "Y" if ea.startswith("y") else "N"
-    else:
-        row["ExerciseAngina"] = "N"
-    if "ST_Slope" in row.columns:
-        row["ST_Slope"] = str(row["ST_Slope"]).strip() or "Flat"
-    else:
-        row["ST_Slope"] = "Flat"
-    return row
+    result = {}
+    # Numeric columns — coerce to number, replace NaN with default
+    for col, default_int in [("Age", 0), ("RestingBP", 0), ("MaxHR", 0)]:
+        try:
+            val = pd.to_numeric(data.get(col, default_int), errors="coerce")
+            result[col] = int(val) if pd.notna(val) else default_int
+        except Exception:
+            result[col] = default_int
+
+    for col, default_float in [("Cholesterol", 0.0), ("Oldpeak", 0.0)]:
+        try:
+            val = pd.to_numeric(data.get(col, default_float), errors="coerce")
+            result[col] = float(val) if pd.notna(val) else default_float
+        except Exception:
+            result[col] = default_float
+
+    try:
+        fbs = pd.to_numeric(data.get("FastingBS", 0), errors="coerce")
+        result["FastingBS"] = int(fbs) if pd.notna(fbs) else 0
+    except Exception:
+        result["FastingBS"] = 0
+
+    # Categorical columns — always strings, never NaN
+    s = str(data.get("Sex", "M")).strip().lower()
+    result["Sex"] = "M" if s.startswith("m") else ("F" if s.startswith("f") else "M")
+    result["ChestPainType"] = str(data.get("ChestPainType", "ASY")).strip().upper() or "ASY"
+    result["RestingECG"] = str(data.get("RestingECG", "Normal")).strip() or "Normal"
+    ea = str(data.get("ExerciseAngina", "N")).strip().lower()
+    result["ExerciseAngina"] = "Y" if ea.startswith("y") else "N"
+    result["ST_Slope"] = str(data.get("ST_Slope", "Flat")).strip() or "Flat"
+
+    return result
 
 
 def features_to_model_frame(row):
-    row = normalize_features_row(row)
+    result = normalize_features_row(row)
+
     full = dict(DEFAULTS)
-    full.update({k: v for k, v in row.to_dict().items() if pd.notna(v)})
+    full.update(result)
     row = pd.DataFrame([full])[REQUIRED_COLS]
 
     # Make sure every categorical column is a plain string column
