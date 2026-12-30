@@ -6,6 +6,6 @@ scikit-learn
 plotly
 pdfplumber
 pypdf
-PyPDF2
 pytesseract
+pdf2image
 Pillow

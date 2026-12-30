@@ -39,6 +39,12 @@ except Exception:
     HAS_OCR = False
     HAS_TESSERACT_BIN = False
 
+try:
+    from pdf2image import convert_from_path, convert_from_bytes
+    HAS_PDF2IMAGE = True
+except Exception:
+    HAS_PDF2IMAGE = False
+
 
 DEFAULTS = {
     "Age": 0, "RestingBP": 0, "Cholesterol": 0.0, "FastingBS": 0,
@@ -48,6 +54,19 @@ DEFAULTS = {
 
 REQUIRED_COLS = ["Age", "RestingBP", "Cholesterol", "FastingBS", "MaxHR", "Oldpeak",
                  "Sex", "ChestPainType", "RestingECG", "ExerciseAngina", "ST_Slope"]
+
+INSTALL_HELP = (
+    "**To read scanned PDFs, you need the OCR engine (tesseract) installed.**\n\n"
+    "- **Windows:** download the installer from "
+    "[UB-Mannheim tesseract](https://github.com/UB-Mannheim/tesseract/wiki) and install it "
+    "(accept the default path `C:\\Program Files\\Tesseract-OCR`).\n"
+    "- **Then** make sure `pytesseract` can find it: run\n"
+    "  `python -c \"import pytesseract; print(pytesseract.get_tesseract_version())\"`\n"
+    "  in the same terminal you use to run `streamlit run app.py`.\n"
+    "- **Streamlit Cloud:** include a `packages.txt` file with `tesseract-ocr` in your repo root "
+    "(Streamlit Cloud installs OS-level dependencies from it).\n\n"
+    "CSV files never need OCR and work today."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -106,18 +125,52 @@ def extract_pdf_tables(file_bytes):
     return tables
 
 
+def _render_pages_to_images(file_bytes, dpi=200):
+    """Return a list of PIL Images for each page of the PDF."""
+    images = []
+    if HAS_PDFPLUMBER:
+        try:
+            with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+                for page in pdf.pages:
+                    try:
+                        images.append(page.to_image(resolution=dpi).original)
+                        continue
+                    except Exception:
+                        pass
+                    try:
+                        from pdf2image import convert_from_bytes
+                        # per-page conversion via first_page/last_page
+                        img = convert_from_bytes(
+                            file_bytes, first_page=page.page_number,
+                            last_page=page.page_number, dpi=dpi
+                        )[0]
+                        images.append(img)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    if not images and HAS_PDF2IMAGE:
+        try:
+            images = convert_from_bytes(file_bytes, dpi=dpi)
+        except Exception:
+            pass
+    return images
+
+
 def ocr_pdf(file_bytes):
-    if not (HAS_OCR and HAS_TESSERACT_BIN and HAS_PDFPLUMBER):
-        return ""
-    text = ""
-    try:
-        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-            for page in pdf.pages:
-                im = page.to_image(resolution=200).original
-                text += pytesseract.image_to_string(im) + "\n"
-    except Exception:
-        pass
-    return text
+    """OCR every page. Returns extracted text and a status string."""
+    if not (HAS_OCR and HAS_TESSERACT_BIN):
+        return "", "OCR not configured (pytesseract or tesseract binary missing)."
+    images = _render_pages_to_images(file_bytes)
+    if not images:
+        return "", "Could not rasterize PDF pages (poppler/pdf2image missing)."
+    parts = []
+    for img in images:
+        try:
+            parts.append(pytesseract.image_to_string(img))
+        except Exception:
+            pass
+    return "\n".join(parts), "OCR complete."
 
 
 def _first_number(s):
@@ -287,7 +340,8 @@ def build_features_from_table(df):
 
 
 def read_pdf(file_bytes):
-    diag = {"pages": 0, "text_chars": 0, "tables_found": 0, "ocr_used": False, "text_sample": ""}
+    diag = {"pages": 0, "text_chars": 0, "tables_found": 0, "ocr_used": False,
+            "text_sample": "", "ocr_note": ""}
 
     text = extract_pdf_text(file_bytes)
     diag["text_chars"] = len(text.strip())
@@ -303,30 +357,35 @@ def read_pdf(file_bytes):
     tables = extract_pdf_tables(file_bytes)
     diag["tables_found"] = len(tables)
 
-    if diag["text_chars"] < 200 and not HAS_OCR:
-        diag["text_sample"] = (diag["text_sample"] + "\n[OCR unavailable — install pytesseract + tesseract binary]")
-        return pd.DataFrame(), "PDF appears to be scanned/image-only and OCR is not installed. See diagnostics below.", diag
-
-    if diag["text_chars"] < 200 and HAS_OCR and HAS_TESSERACT_BIN:
-        ocr_text = ocr_pdf(file_bytes)
+    # If there is no digital text (scanned PDF), try OCR
+    if diag["text_chars"] < 200:
+        ocr_text, ocr_status = ocr_pdf(file_bytes)
+        diag["ocr_note"] = ocr_status
         if ocr_text.strip():
             text = ocr_text
             diag["text_chars"] = len(text.strip())
             diag["ocr_used"] = True
             diag["text_sample"] = text[:400]
+        else:
+            diag["text_sample"] = (diag["text_sample"] or "") + "\n[OCR: " + ocr_status + "]"
 
+    # 1) Keyword-based extraction from text
     feats, found = extract_features_from_text(text)
     if feats is not None:
         note = "Extracted from PDF text using field matching."
+        if diag["ocr_used"]:
+            note = "Extracted from PDF via OCR (scanned document) using field matching."
         if found:
             note += " Matched lines: " + "; ".join(f"{k} ← '{v[:60]}'" for k, v in list(found.items())[:6])
         return pd.DataFrame([feats]), note, diag
 
+    # 2) Table-based extraction
     for tbl in tables:
         row, note = build_features_from_table(tbl)
         if row is not None:
             return row, note, diag
 
+    # 3) Plain text lines that look like Parameter/Value pairs
     if text.strip():
         rows = []
         for ln in text.splitlines():
@@ -483,10 +542,10 @@ with st.sidebar:
     st.markdown("Model: K-Nearest Neighbors (KNN)")
     st.markdown("---")
     st.markdown("**File upload**")
-    st.markdown("- CSV: auto-detects columns")
-    st.markdown("- PDF: text/table/keyword extraction, then OCR")
+    st.markdown("- CSV: auto-detects columns (works today)")
+    st.markdown("- PDF: text/table/keyword extraction, then OCR for scanned pages")
     if not HAS_OCR:
-        st.warning("OCR unavailable (install `pytesseract` + the tesseract binary).")
+        st.warning("OCR not configured — scanned PDFs need manual entry.")
     elif not HAS_TESSERACT_BIN:
         st.warning("pytesseract installed but the tesseract binary is missing.")
     with st.expander("📚 Risk Factors"):
@@ -589,7 +648,10 @@ if uploaded_file is not None:
 
         if diag:
             with st.expander("🔎 PDF extraction diagnostics"):
-                st.write(f"Pages: {diag.get('pages', 0)} | Text chars: {diag.get('text_chars', 0)} | Tables found: {diag.get('tables_found', 0)} | OCR used: {diag.get('ocr_used', False)}")
+                st.write(f"Pages: {diag.get('pages', 0)} | Text chars: {diag.get('text_chars', 0)} | "
+                         f"Tables found: {diag.get('tables_found', 0)} | OCR used: {diag.get('ocr_used', False)}")
+                if diag.get("ocr_note"):
+                    st.write(f"OCR status: {diag['ocr_note']}")
                 if diag.get("text_sample"):
                     st.caption("First 400 characters of extracted text:")
                     st.text(diag["text_sample"])
@@ -622,6 +684,10 @@ if uploaded_file is not None:
 st.markdown("---")
 with st.expander("🛠️ Can't read your file? Enter values manually"):
     manual_entry_form()
+
+if not HAS_OCR or not HAS_TESSERACT_BIN:
+    with st.expander("📖 How to enable PDF (scanned) reading"):
+        st.markdown(INSTALL_HELP)
 
 
 st.markdown("---")
