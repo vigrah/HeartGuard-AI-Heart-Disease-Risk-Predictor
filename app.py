@@ -4,17 +4,296 @@ import numpy as np
 import joblib
 import plotly.express as px
 import plotly.graph_objects as go
+import re
+import io
 from sklearn.preprocessing import StandardScaler
 
-# Page configuration
+# Optional PDF support (graceful if not installed)
+try:
+    import pdfplumber
+    HAS_PDF = True
+except Exception:
+    HAS_PDF = False
+
+# ---------------------------------------------------------------------------
+# Medical report parsing — auto-detects format, no required parameter names
+# ---------------------------------------------------------------------------
+
+def extract_text_from_pdf(file_bytes: bytes) -> str:
+    """Extract text from a PDF file-like buffer."""
+    text = ""
+    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+        for page in pdf.pages:
+            page_text = page.extract_text()
+            if page_text:
+                text += page_text + "\n"
+    return text
+
+
+def parse_pdf_to_dataframe(text: str) -> pd.DataFrame:
+    """
+    Best-effort parse of PDF-extracted text into a DataFrame with
+    Category/Parameter/Value/Unit columns. Falls back to raw lines if no
+    table-like structure is detected.
+    """
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Try to split into tokens that look like a table row
+        parts = re.split(r'\s{2,}|\t|\|', line)
+        parts = [p.strip() for p in parts if p.strip()]
+        if len(parts) >= 2:
+            rows.append(parts)
+
+    if not rows:
+        return pd.DataFrame()
+
+    max_cols = max(len(r) for r in rows)
+    normalized = [r + [""] * (max_cols - len(r)) for r in rows]
+    col_names = ["Category", "Parameter", "Value", "Unit", "Notes"][:max_cols]
+    if len(col_names) < max_cols:
+        col_names += [f"Col{i}" for i in range(len(col_names), max_cols)]
+    df = pd.DataFrame(normalized, columns=col_names[:max_cols])
+    return df
+
+
+def parse_medical_report(df: pd.DataFrame):
+    """
+    Parses a 'Long Format' medical report into a 'Wide Format' patient record.
+    Auto-scans for parameters — no hardcoded column names required beyond
+    the long-format structure (Category/Parameter/Value).
+    """
+    # Detect long-format CSV: needs at least a parameter column and a value column
+    param_col = None
+    value_col = None
+    for c in df.columns:
+        if c.lower() in ("parameter", "param", "test", "name", "item"):
+            param_col = c
+        if c.lower() in ("value", "val", "result", "reading"):
+            value_col = c
+
+    if param_col is None or value_col is None:
+        return None
+
+    features = {}
+
+    def get_val(param_name):
+        mask = df[param_col].astype(str).str.contains(param_name, case=False, na=False)
+        match = df[mask]
+        if not match.empty:
+            return str(match.iloc[0][value_col])
+        return None
+
+    # Extract Age (e.g., "91Y 2M 3D" -> 91)
+    age_str = get_val("Age")
+    if age_str:
+        age_match = re.search(r"(\d+)", age_str)
+        if age_match:
+            features["Age"] = int(age_match.group(1))
+
+    # Extract Sex (Male -> M)
+    gender_str = get_val("Gender") or get_val("Sex")
+    if gender_str:
+        features["Sex"] = "M" if "male" in gender_str.lower() and "female" not in gender_str.lower() else "F"
+
+    # Extract RestingBP (e.g., "110/70" -> 110)
+    bp_str = get_val("Blood Pressure")
+    if bp_str:
+        bp_match = re.search(r"(\d+)", bp_str)
+        if bp_match:
+            features["RestingBP"] = int(bp_match.group(1))
+
+    # Extract Cholesterol
+    chol_str = get_val("Cholesterol") or get_val("Total Cholesterol")
+    if chol_str:
+        features["Cholesterol"] = float(re.sub(r"[^0-9.]", "", chol_str))
+
+    # Extract MaxHR
+    hr_str = get_val("Heart Rate") or get_val("Ventricular Rate")
+    if hr_str:
+        features["MaxHR"] = int(float(re.sub(r"[^0-9.]", "", hr_str)))
+
+    # Extract FastingBS (Approximate from HbA1c if needed)
+    hba1c_str = get_val("HB A1C") or get_val("HbA1c") or get_val("A1C")
+    if hba1c_str:
+        try:
+            features["FastingBS"] = 1 if float(re.sub(r"[^0-9.]", "", hba1c_str)) > 6.5 else 0
+        except Exception:
+            features["FastingBS"] = 0
+
+    # Defaults for fields that are harder to find in reports
+    features.setdefault("Oldpeak", 1.0)
+    features.setdefault("ChestPainType", "ASY")
+    features.setdefault("RestingECG", "Normal")
+    features.setdefault("ExerciseAngina", "N")
+    features.setdefault("ST_Slope", "Flat")
+    features.setdefault("FastingBS", features.get("FastingBS", 0))
+
+    return pd.DataFrame([features])
+
+
+def auto_map_columns(df: pd.DataFrame):
+    """
+    For wide-format CSVs, auto-map common column-name aliases to the
+    10 features the model needs. Returns (mapped_df, missing_columns).
+    """
+    alias_map = {
+        "Age": ["age", "patient_age", "age_years"],
+        "Sex": ["sex", "gender"],
+        "RestingBP": ["restingbp", "resting_bp", "resting_blood_pressure", "blood_pressure", "bp"],
+        "Cholesterol": ["cholesterol", "chol", "total_cholesterol"],
+        "MaxHR": ["maxhr", "max_hr", "max_heart_rate", "maximum_heart_rate"],
+        "Oldpeak": ["oldpeak", "st_depression", "st_depression_exercise"],
+        "ChestPainType": ["chestpaintype", "chest_pain_type", "cp"],
+        "RestingECG": ["restingecg", "resting_ecg", "ecg"],
+        "ExerciseAngina": ["exerciseangina", "exercise_angina"],
+        "ST_Slope": ["st_slope", "stslope"],
+    }
+
+    # Lowercase column lookup
+    lower_to_col = {str(c).lower().strip(): c for c in df.columns}
+
+    mapped = {}
+    missing = []
+    for target, aliases in alias_map.items():
+        found = None
+        for alias in aliases:
+            if alias in lower_to_col:
+                found = lower_to_col[alias]
+                break
+        if found is not None:
+            mapped[target] = df[found]
+        else:
+            missing.append(target)
+
+    if mapped:
+        mapped_df = pd.DataFrame(mapped)
+    else:
+        mapped_df = df.copy()
+
+    return mapped_df, missing
+
+
+def read_uploaded_file(uploaded_file) -> pd.DataFrame:
+    """
+    Auto-detect file type (CSV or PDF) and return a DataFrame.
+    For PDFs, extracts text and attempts table-like parsing.
+    """
+    name = uploaded_file.name.lower()
+    file_bytes = uploaded_file.read()
+
+    if name.endswith(".pdf"):
+        if not HAS_PDF:
+            raise ValueError("PDF support requires the `pdfplumber` package. Please install it.")
+        text = extract_text_from_pdf(file_bytes)
+        return parse_pdf_to_dataframe(text)
+
+    # Default: treat as CSV
+    # Try common separators and encodings
+    for sep in [",", ";", "\t", "|"]:
+        try:
+            uploaded_file.seek(0)
+            df = pd.read_csv(uploaded_file, sep=sep)
+            if df.shape[1] > 1:
+                return df
+        except Exception:
+            continue
+    # Last resort: default comma
+    uploaded_file.seek(0)
+    return pd.read_csv(uploaded_file)
+
+
+def build_features_from_upload(df: pd.DataFrame):
+    """
+    Given an uploaded DataFrame, auto-detect its format and return a
+    single-row DataFrame with the 10 features the model expects.
+    Returns (features_df, error_message_or_None, notes).
+    """
+    notes = []
+
+    # Detect long-format medical report (Category/Parameter/Value style)
+    has_param_value = any(
+        c.lower() in ("parameter", "param", "test", "name", "item")
+        for c in df.columns
+    ) and any(
+        c.lower() in ("value", "val", "result", "reading")
+        for c in df.columns
+    )
+
+    if has_param_value:
+        notes.append("Detected long-format medical report (Category/Parameter/Value).")
+        wide = parse_medical_report(df)
+        if wide is None:
+            return None, "Could not parse the long-format report. Make sure it has Parameter and Value columns.", notes
+        return wide, None, notes
+
+    # Otherwise: wide format — auto-map columns
+    mapped, missing = auto_map_columns(df)
+    if missing:
+        return None, f"CSV is missing required columns: {', '.join(missing)}", notes
+
+    # Take the first row as the patient record
+    row = mapped.iloc[0:1].copy()
+
+    # Normalize types
+    try:
+        row["Age"] = pd.to_numeric(row["Age"], errors="coerce").fillna(0).astype(int)
+    except Exception:
+        pass
+    try:
+        row["RestingBP"] = pd.to_numeric(row["RestingBP"], errors="coerce").fillna(0).astype(int)
+    except Exception:
+        pass
+    try:
+        row["Cholesterol"] = pd.to_numeric(row["Cholesterol"], errors="coerce").fillna(0).astype(float)
+    except Exception:
+        pass
+    try:
+        row["MaxHR"] = pd.to_numeric(row["MaxHR"], errors="coerce").fillna(0).astype(int)
+    except Exception:
+        pass
+    try:
+        row["Oldpeak"] = pd.to_numeric(row["Oldpeak"], errors="coerce").fillna(1.0).astype(float)
+    except Exception:
+        pass
+
+    # Normalize categorical values
+    if "Sex" in row.columns:
+        s = str(row["Sex"].iloc[0]).strip().lower()
+        row["Sex"] = "M" if s.startswith("m") else ("F" if s.startswith("f") else "M")
+    if "ChestPainType" in row.columns:
+        row["ChestPainType"] = str(row["ChestPainType"].iloc[0]).strip().upper()
+    if "RestingECG" in row.columns:
+        row["RestingECG"] = str(row["RestingECG"].iloc[0]).strip()
+    if "ExerciseAngina" in row.columns:
+        ea = str(row["ExerciseAngina"].iloc[0]).strip().lower()
+        row["ExerciseAngina"] = "Y" if ea.startswith("y") else "N"
+    if "ST_Slope" in row.columns:
+        row["ST_Slope"] = str(row["ST_Slope"].iloc[0]).strip()
+
+    # FastingBS: ensure 0/1
+    if "FastingBS" in row.columns:
+        try:
+            row["FastingBS"] = int(float(row["FastingBS"].iloc[0]))
+        except Exception:
+            row["FastingBS"] = 0
+
+    return row, None, notes
+
+
+# ---------------------------------------------------------------------------
+# App UI
+# ---------------------------------------------------------------------------
+
 st.set_page_config(
     page_title="Heart Disease Prediction",
     page_icon="❤️",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-# Custom CSS for better styling
 st.markdown("""
     <style>
     .main-header {
@@ -49,9 +328,9 @@ st.markdown("""
 # Load models and preprocessors with caching
 @st.cache_resource
 def load_models():
-    model = joblib.load('KNN_heart.pkl')
-    scaler = joblib.load('scaler.pkl')
-    expected_columns = joblib.load('columns.pkl')
+    model = joblib.load("KNN_heart.pkl")
+    scaler = joblib.load("scaler.pkl")
+    expected_columns = joblib.load("columns.pkl")
     return model, scaler, expected_columns
 
 try:
@@ -68,8 +347,10 @@ with st.sidebar:
     st.markdown("**About**")
     st.markdown("Built with ❤️ using Streamlit & scikit-learn")
     st.markdown("Model: K-Nearest Neighbors (KNN)")
-
-    # Risk factor info
+    st.markdown("---")
+    st.markdown("**File upload**")
+    st.markdown("- CSV: any column naming — auto-detected")
+    st.markdown("- PDF: text extraction (requires `pdfplumber`)")
     with st.expander("📚 Risk Factors"):
         st.markdown("""
         - **Age**: Risk increases with age
@@ -94,7 +375,7 @@ with col1:
     demo_col1, demo_col2 = st.columns(2)
     with demo_col1:
         age = st.slider("Age", 18, 100, 45, help="Patient's age in years")
-        sex = st.selectbox("Sex", ['Male', 'Female'], index=0)
+        sex = st.selectbox("Sex", ["Male", "Female"], index=0)
 
     with demo_col2:
         resting_bp = st.number_input("Resting Blood Pressure (mm Hg)", 80, 200, 120,
@@ -159,26 +440,26 @@ with col2:
 if st.button("🔮 Predict Heart Disease Risk", type="primary"):
     with st.spinner("Analyzing patient data..."):
         # Map inputs to model format
-        sex_map = 'M' if sex == 'Male' else 'F'
+        sex_map = "M" if sex == "Male" else "F"
         chest_pain_map = chest_pain.split()[0]
-        resting_ecg_map = {'Normal': 'Normal', 'ST-T Wave Abnormality': 'ST', 'LVH (Left Ventricular Hypertrophy)': 'LVH'}[resting_ecg]
-        exercise_angina_map = 'Y' if exercise_angina == 'Yes' else 'N'
+        resting_ecg_map = {"Normal": "Normal", "ST-T Wave Abnormality": "ST", "LVH (Left Ventricular Hypertrophy)": "LVH"}[resting_ecg]
+        exercise_angina_map = "Y" if exercise_angina == "Yes" else "N"
         st_slope_map = st_slope.split()[0]
-        fasting_bs_map = 1 if fasting_bs == 'Yes' else 0
+        fasting_bs_map = 1 if fasting_bs == "Yes" else 0
 
         # Create input dictionary
         raw_input = {
-            'Age': age,
-            'RestingBP': resting_bp,
-            'Cholesterol': cholesterol,
-            'FastingBS': fasting_bs_map,
-            'MaxHR': max_hr,
-            'Oldpeak': oldpeak,
-            'Sex_' + sex_map: 1,
-            'ChestPainType_' + chest_pain_map: 1,
-            'RestingECG_' + resting_ecg_map: 1,
-            'ExerciseAngina_' + exercise_angina_map: 1,
-            'ST_Slope_' + st_slope_map: 1
+            "Age": age,
+            "RestingBP": resting_bp,
+            "Cholesterol": cholesterol,
+            "FastingBS": fasting_bs_map,
+            "MaxHR": max_hr,
+            "Oldpeak": oldpeak,
+            "Sex_" + sex_map: 1,
+            "ChestPainType_" + chest_pain_map: 1,
+            "RestingECG_" + resting_ecg_map: 1,
+            "ExerciseAngina_" + exercise_angina_map: 1,
+            "ST_Slope_" + st_slope_map: 1,
         }
 
         # Fill missing columns
@@ -208,19 +489,19 @@ if st.button("🔮 Predict Heart Disease Risk", type="primary"):
             fig = go.Figure(go.Indicator(
                 mode="gauge+number+delta",
                 value=prediction_proba[1] * 100,
-                domain={'x': [0, 1], 'y': [0, 1]},
-                title={'text': "Risk Level", 'font': {'size': 24}},
-                delta={'reference': 50, 'increasing': {'color': "red"}},
+                domain={"x": [0, 1], "y": [0, 1]},
+                title={"text": "Risk Level", "font": {"size": 24}},
+                delta={"reference": 50, "increasing": {"color": "red"}},
                 gauge={
-                    'axis': {'range': [0, 100], 'tickwidth': 1},
-                    'bar': {'color': "red"},
-                    'bgcolor': "white",
-                    'borderwidth': 2,
-                    'bordercolor': "gray",
-                    'steps': [
-                        {'range': [0, 30], 'color': "#e8f5e9"},
-                        {'range': [30, 70], 'color': "#fff3e0"},
-                        {'range': [70, 100], 'color': "#ffebee"}
+                    "axis": {"range": [0, 100], "tickwidth": 1},
+                    "bar": {"color": "red"},
+                    "bgcolor": "white",
+                    "borderwidth": 2,
+                    "bordercolor": "gray",
+                    "steps": [
+                        {"range": [0, 30], "color": "#e8f5e9"},
+                        {"range": [30, 70], "color": "#fff3e0"},
+                        {"range": [70, 100], "color": "#ffebee"}
                     ],
                 }))
             fig.update_layout(height=250, margin=dict(l=20, r=20, t=40, b=20))
@@ -238,19 +519,19 @@ if st.button("🔮 Predict Heart Disease Risk", type="primary"):
             fig = go.Figure(go.Indicator(
                 mode="gauge+number+delta",
                 value=prediction_proba[1] * 100,
-                domain={'x': [0, 1], 'y': [0, 1]},
-                title={'text': "Risk Level", 'font': {'size': 24}},
-                delta={'reference': 50, 'increasing': {'color': "green"}},
+                domain={"x": [0, 1], "y": [0, 1]},
+                title={"text": "Risk Level", "font": {"size": 24}},
+                delta={"reference": 50, "increasing": {"color": "green"}},
                 gauge={
-                    'axis': {'range': [0, 100], 'tickwidth': 1},
-                    'bar': {'color': "green"},
-                    'bgcolor': "white",
-                    'borderwidth': 2,
-                    'bordercolor': "gray",
-                    'steps': [
-                        {'range': [0, 30], 'color': "#e8f5e9"},
-                        {'range': [30, 70], 'color': "#fff3e0"},
-                        {'range': [70, 100], 'color': "#ffebee"}
+                    "axis": {"range": [0, 100], "tickwidth": 1},
+                    "bar": {"color": "green"},
+                    "bgcolor": "white",
+                    "borderwidth": 2,
+                    "bordercolor": "gray",
+                    "steps": [
+                        {"range": [0, 30], "color": "#e8f5e9"},
+                        {"range": [30, 70], "color": "#fff3e0"},
+                        {"range": [70, 100], "color": "#ffebee"}
                     ],
                 }))
             fig.update_layout(height=250, margin=dict(l=20, r=20, t=40, b=20))
@@ -262,48 +543,54 @@ if st.button("🔮 Predict Heart Disease Risk", type="primary"):
 
             # Create feature summary
             feature_data = {
-                'Feature': ['Age', 'Resting BP', 'Cholesterol', 'Max HR', 'Oldpeak'],
-                'Value': [age, resting_bp, cholesterol, max_hr, oldpeak],
-                'Risk Impact': ['Medium' if age > 50 else 'Low',
-                               'High' if resting_bp > 140 else 'Medium' if resting_bp > 120 else 'Low',
-                               'High' if cholesterol > 240 else 'Medium' if cholesterol > 200 else 'Low',
-                               'Low' if max_hr > 140 else 'Medium',
-                               'High' if oldpeak > 2 else 'Medium' if oldpeak > 1 else 'Low']
+                "Feature": ["Age", "Resting BP", "Cholesterol", "Max HR", "Oldpeak"],
+                "Value": [age, resting_bp, cholesterol, max_hr, oldpeak],
+                "Risk Impact": ["Medium" if age > 50 else "Low",
+                               "High" if resting_bp > 140 else "Medium" if resting_bp > 120 else "Low",
+                               "High" if cholesterol > 240 else "Medium" if cholesterol > 200 else "Low",
+                               "Low" if max_hr > 140 else "Medium",
+                               "High" if oldpeak > 2 else "Medium" if oldpeak > 1 else "Low"]
             }
             feature_df = pd.DataFrame(feature_data)
 
-            fig = px.bar(feature_df, x='Feature', y='Value', color='Risk Impact',
-                        color_discrete_map={'Low': '#4caf50', 'Medium': '#ff9800', 'High': '#f44336'},
+            fig = px.bar(feature_df, x="Feature", y="Value", color="Risk Impact",
+                        color_discrete_map={"Low": "#4caf50", "Medium": "#ff9800", "High": "#f44336"},
                         title="Clinical Features Overview")
             fig.update_layout(showlegend=True, height=300)
             st.plotly_chart(fig, use_container_width=True)
 
 # Additional section for batch predictions
 st.markdown("---")
-st.subheader("📁 Batch Prediction (CSV Upload)")
+st.subheader("📁 Batch Prediction (File Upload)")
 
-uploaded_file = st.file_uploader("Upload a CSV file with patient data", type=['csv'])
+uploaded_file = st.file_uploader("Upload a CSV or PDF patient report", type=["csv", "pdf"])
 
 if uploaded_file is not None:
     try:
-        df = pd.read_csv(uploaded_file)
-        st.write(f"Uploaded {len(df)} records")
+        df = read_uploaded_file(uploaded_file)
+        st.write(f"Uploaded file: {df.shape[0]} rows × {df.shape[1]} columns")
+        with st.expander("Preview uploaded data"):
+            st.dataframe(df.head(20), use_container_width=True)
 
         if st.button("Run Batch Prediction"):
             try:
-                # Expected raw columns in the CSV
-                required_cols = ['Age', 'RestingBP', 'Cholesterol', 'FastingBS',
-                                 'MaxHR', 'Oldpeak', 'Sex', 'ChestPainType',
-                                 'RestingECG', 'ExerciseAngina', 'ST_Slope']
-                missing = [c for c in required_cols if c not in df.columns]
-                if missing:
-                    st.error(f"CSV is missing required columns: {', '.join(missing)}")
+                features_df, err, notes = build_features_from_upload(df)
+                if err:
+                    st.error(err)
                 else:
+                    if notes:
+                        for n in notes:
+                            st.info(n)
+
                     # One-hot encode the same way training did
+                    required_cols = ["Age", "RestingBP", "Cholesterol", "FastingBS",
+                                     "MaxHR", "Oldpeak", "Sex", "ChestPainType",
+                                     "RestingECG", "ExerciseAngina", "ST_Slope"]
+
                     encoded = pd.get_dummies(
-                        df[required_cols],
-                        columns=['Sex', 'ChestPainType', 'RestingECG',
-                                 'ExerciseAngina', 'ST_Slope']
+                        features_df[required_cols],
+                        columns=["Sex", "ChestPainType", "RestingECG",
+                                 "ExerciseAngina", "ST_Slope"]
                     )
                     # Fill missing one-hot columns with 0, match column order
                     for col in expected_columns:
@@ -313,26 +600,22 @@ if uploaded_file is not None:
 
                     # Scale and predict
                     scaled = scaler.transform(encoded)
-                    df['Prediction'] = model.predict(scaled)
-                    df['Risk Probability (%)'] = (model.predict_proba(scaled)[:, 1] * 100).round(1)
-                    df['Risk'] = df['Prediction'].map({1: 'High Risk', 0: 'Low Risk'})
+                    prediction = model.predict(scaled)[0]
+                    prediction_proba = model.predict_proba(scaled)[0]
 
-                    st.success(f"Batch prediction completed for {len(df)} patients!")
-                    st.dataframe(df, use_container_width=True)
+                    if prediction == 1:
+                        st.error(f"### ⚠️ High Risk of Heart Disease (probability: {prediction_proba[1]*100:.1f}%)")
+                    else:
+                        st.success(f"### ✅ Low Risk of Heart Disease (probability: {prediction_proba[1]*100:.1f}%)")
 
-                    # Summary chart
-                    risk_counts = df['Risk'].value_counts().reset_index()
-                    risk_counts.columns = ['Risk', 'Count']
-                    fig = px.pie(risk_counts, names='Risk', values='Count',
-                                 title="Risk Distribution", hole=0.4,
-                                 color='Risk',
-                                 color_discrete_map={'High Risk': '#f44336', 'Low Risk': '#4caf50'})
-                    st.plotly_chart(fig, use_container_width=True)
+                    # Show extracted features
+                    st.markdown("#### 📋 Extracted Features")
+                    st.dataframe(features_df, use_container_width=True)
 
                     # Download button
-                    csv_out = df.to_csv(index=False).encode('utf-8')
-                    st.download_button("Download Results as CSV", csv_out,
-                                       "heart_disease_predictions.csv", "text/csv")
+                    csv_out = features_df.to_csv(index=False).encode("utf-8")
+                    st.download_button("Download Extracted Features as CSV", csv_out,
+                                       "extracted_features.csv", "text/csv")
             except Exception as e:
                 st.error(f"Prediction error: {e}")
     except Exception as e:
